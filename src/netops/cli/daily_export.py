@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import os
+import json
+import stat
 import re
 import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
@@ -176,7 +179,189 @@ def _build_export_command(ssh, prop: str) -> str:
     return r'/export file="__netops_export__"'
 
 
-def _collect_one_blocking(dev: Device, *, delete_remote_logs: bool) -> Tuple[str, Dict[str, bytes], Dict[str, bytes], Dict[str, bytes], str, Optional[str]]:
+def _safe_name(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("._") or "device"
+
+
+def _command_text(ssh, command: str) -> str:
+    result = ssh_exec(ssh, command)
+    if isinstance(result, tuple):
+        out, err, rc = result
+        if rc or re.search(r"(?im)^\s*(?:error:|syntax error|unknown command)", out + err):
+            raise RuntimeError(f"Command failed: {command}: {err or out}")
+        return out
+    return result
+
+
+def _junos_error_detail(text: str) -> str:
+    # Match command diagnostics at the start, never historical messages inside logs.
+    lines = text.strip().splitlines()
+    for line in lines[:3]:
+        if re.match(r"(?i)^(?:error:|syntax error|unknown command|permission denied|(?:show|cli):.*(?:not found|denied)|(?:could not|cannot|unable to) open|[A-Za-z0-9_/.-]+: (?:no such file or directory|permission denied)$)", line.strip()):
+            return line.strip()[:250]
+    return ""
+
+
+def _junos_log_names(configuration: str) -> set[str]:
+    # The conventional command audit file may exist from earlier configuration.
+    names = {"interactive-commands"}
+    for name, severity in re.findall(
+            r'(?m)^set system syslog file "?([A-Za-z0-9_][A-Za-z0-9_.-]*)"?\s+(?:interactive-commands|change-log)\s+(\S+)', configuration):
+        if severity != "none":
+            names.add(name)
+    return names
+
+
+def _is_junos_syslog(name: str, bases: set[str]) -> bool:
+    return any(name == base or re.fullmatch(re.escape(base) + r"\.\d+(?:\.gz)?", name) for base in bases)
+
+
+def _junos_command(ssh, command: str) -> str:
+    # Use native CLI commands first. Only a Unix shell's command-not-found
+    # response warrants cli -c; Junos syntax/permission errors do not.
+    def run(text):
+        out, err, rc = ssh_exec(ssh, text, timeout=120)
+        failed = rc or re.search(r"(?im)^\s*(?:error:|syntax error|unknown command)", out + err)
+        return out, err, failed
+
+    try:
+        out, err, failed = run(command)
+        if failed and re.search(r"(?i)(command not found|not found|unknown command: show)", out + err):
+            # Double quotes are understood by both Junos and Unix login shells.
+            if re.search(r'["`$\\\r\n]', command):
+                raise ValueError("Unsupported character in Junos command")
+            out, err, failed = run(f'cli -c "{command}"')
+        if failed:
+            # Do not include configuration output, which may contain secrets.
+            detail = _junos_error_detail(err) or _junos_error_detail(out) or "nonzero exit status; no recognized diagnostic"
+            raise RuntimeError(f"Junos command failed: {command}: {detail}")
+        return out
+    except TimeoutError as exc:
+        raise TimeoutError(f"Junos command timed out after 120s: {command}") from exc
+
+
+def _collect_junos_logs_cli(ssh, hostname: str, log, label: str, configuration: str = "") -> Dict[str, bytes]:
+    """Read logs through operational CLI when the SFTP subsystem is unavailable."""
+    listing = _junos_command(ssh, "file list /var/log/ detail | display xml | no-more")
+    root = ET.fromstring(listing)
+    # Junos RPC replies use versioned XML namespaces.
+    for element in root.iter():
+        element.tag = element.tag.rsplit("}", 1)[-1]
+    if root.find(".//rpc-error") is not None:
+        raise RuntimeError("CLI log listing failed; check file access permissions")
+    logs = {}
+    bases = _junos_log_names(configuration)
+    for entry in root.iter("file-information"):
+        name = entry.findtext("file-name", "").strip()
+        if (entry.find("file-directory") is not None or entry.find("file-symlink-target") is not None
+                or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name)
+                or re.fullmatch(r"(?:wtmp|utmp|lastlog)(?:\..*)?", name)):
+            continue
+        if not _is_junos_syslog(name, bases):
+            continue
+        try:
+            text = _junos_command(ssh, f"show log {name} | no-more")
+            diagnostic = _junos_error_detail(text)
+            if diagnostic:
+                raise RuntimeError(diagnostic)
+            # show log expands compressed rotations; label the saved contents as text.
+            saved_name = name[:-3] + ".txt" if name.endswith(".gz") else name
+            logs[f"junos-log/{hostname}_{saved_name}"] = text.encode("utf-8")
+        except Exception as exc:
+            log.warning(f"{label}: cannot read {name} through CLI: {exc}")
+    if not logs:
+        log.warning(f"{label}: no readable user-change log files found through CLI")
+    return logs
+
+
+def _collect_junos(dev: Device):
+    log = get_logger()
+    ssh = None
+    stage = "credentials"
+    errors = []
+    exports = {}
+    logs = {}
+    sftp = None
+    try:
+        user, pw = resolve_env(dev.user_env, dev.pw_env)
+        stage = "SSH connection"
+        ssh = make_ssh_client(dev.mgmt_ip, dev.port, user, pw, timeout=30)
+        stage = "hostname lookup"
+        version = _junos_command(ssh, "show version | no-more")
+        match = re.search(r"(?im)^Hostname:\s*(\S+)", version)
+        hostname = _safe_name(match.group(1) if match else dev.device or dev.mgmt_ip)
+        for extension, pipe in (("conf", " | display set"), ("json", " | display json")):
+            stage = f"{extension} export"
+            try:
+                output = _junos_command(ssh, f"show configuration{pipe} | no-more")
+                if not output.strip():
+                    raise RuntimeError("Empty configuration output")
+                if extension == "json":
+                    json.loads(output)
+                exports[f"{hostname}_export.{extension}"] = output
+                # SECRET-DATA is also a normal inline annotation on visible secrets.
+                # Preserve the export; do not reject every annotated configuration.
+                if "ACCESS-DENIED" in output or re.search(r"/\*\s*SECRET-DATA\s*\*/", output):
+                    errors.append(f"{extension}: configuration contains permission redactions; saved partial export")
+            except Exception as exc:
+                errors.append(f"{stage}: {type(exc).__name__}: {exc}")
+        if dev.has_role("backup"):
+            configuration = exports.get(f"{hostname}_export.conf", "")
+            if not re.search(r"(?m)^set system syslog file .+ (?:interactive-commands|change-log) (?!none\b)\S+", configuration):
+                log.warning(f"{dev.site}/{hostname}: no explicit user-change logging found in exported configuration; collecting commit history and any existing interactive-commands logs")
+            try:
+                history = _junos_command(ssh, "show system commit | no-more")
+                logs[f"junos-log/{hostname}_commit-history.txt"] = history.encode("utf-8")
+            except Exception as exc:
+                log.warning(f"{dev.site}/{hostname}: cannot collect commit history: {exc}")
+            try:
+                bases = _junos_log_names(exports.get(f"{hostname}_export.conf", ""))
+                # Collect regular syslog files, including rotations, but exclude directories,
+                # symlinks and binary login accounting files. Never delete Junos logs.
+                stage = "log download"
+                sftp = ssh.open_sftp()
+                sftp.get_channel().settimeout(120)
+                for entry in sftp.listdir_attr("/var/log"):
+                    name = entry.filename
+                    if (not stat.S_ISREG(entry.st_mode or 0) or name in {"wtmp", "utmp", "lastlog"}
+                            or name != Path(name).name or "/" in name or "\\" in name):
+                        continue
+                    if not _is_junos_syslog(name, bases):
+                        continue
+                    try:
+                        logs[f"junos-log/{hostname}_{_safe_name(name)}"] = _sftp_read_bytes(sftp, f"/var/log/{name}")
+                    except Exception as exc:
+                        log.warning(f"{dev.site}/{hostname}: cannot download {name}: {exc}")
+            except Exception as exc:
+                log.info(f"{dev.site}/{hostname}: SFTP unavailable ({exc}); trying CLI log collection")
+                try:
+                    logs.update(_collect_junos_logs_cli(ssh, hostname, log, f"{dev.site}/{hostname}", exports.get(f"{hostname}_export.conf", "")))
+                except Exception as fallback_exc:
+                    log.warning(f"{dev.site}/{hostname}: Junos logs unavailable through SFTP ({exc}) and CLI ({fallback_exc})")
+        return dev.site, {}, {}, logs, exports, "; ".join(errors) or None
+    except Exception as exc:
+        return dev.site, {}, {}, logs, exports, f"{stage}: {type(exc).__name__}: {exc}"
+    finally:
+        if sftp is not None:
+            sftp.close()
+        if ssh is not None:
+            ssh.close()
+
+
+def _unique_files(files, used):
+    """Allocate archive names once so duplicate identities never overwrite files."""
+    for name, data in files.items():
+        candidate = name
+        path = Path(name)
+        number = 2
+        while candidate.casefold() in used:
+            candidate = str(path.with_name(f"{path.stem}_{number}{path.suffix}")).replace("\\", "/")
+            number += 1
+        used.add(candidate.casefold())
+        yield candidate, data
+
+
+def _collect_one_blocking(dev: Device, *, delete_remote_logs: bool) -> Tuple[str, Dict[str, bytes], Dict[str, bytes], Dict[str, bytes], Dict[str, str], Optional[str]]:
     """
     Single-connection collector:
     Returns (site_name, hash_logs_dict, changelog_logs_dict, hotspot_dict, export_text, error_str|None)
@@ -184,6 +369,8 @@ def _collect_one_blocking(dev: Device, *, delete_remote_logs: bool) -> Tuple[str
     - Always exports
     - Logs + hotspot only if 'backup' role present
     """
+    if dev.system.strip().lower() in {"juniper", "junos"}:
+        return _collect_junos(dev)
     log = get_logger()
     prop, ip = dev.site, dev.mgmt_ip
 
@@ -193,15 +380,21 @@ def _collect_one_blocking(dev: Device, *, delete_remote_logs: bool) -> Tuple[str
     except Exception as e:
         msg = f"Env resolve failed: {e}"
         log.error(f"{prop}: {msg}")
-        return prop, {}, {}, {}, "", msg
+        return prop, {}, {}, {}, {}, msg
 
-    ssh = make_ssh_client(ip, 22, user, pw)
+    ssh = make_ssh_client(ip, dev.port, user, pw)
     sftp = None
     try:
         try:
             ssh_exec(ssh, "setline 0")
         except Exception:
             pass
+
+        try:
+            identity = _command_text(ssh, ":put [/system identity get name]").strip()
+        except Exception:
+            identity = dev.device or dev.mgmt_ip
+        identity = _safe_name(identity)
 
         # --- EXPORT ---
         try:
@@ -211,7 +404,7 @@ def _collect_one_blocking(dev: Device, *, delete_remote_logs: bool) -> Tuple[str
         except Exception as e:
             msg = f"Export failed: {e}"
             log.error(f"{prop}: {msg}")
-            return prop, {}, {}, {}, "", msg
+            return prop, {}, {}, {}, {}, msg
 
         try:
             sftp = ssh.open_sftp()
@@ -220,7 +413,7 @@ def _collect_one_blocking(dev: Device, *, delete_remote_logs: bool) -> Tuple[str
         except Exception as e:
             msg = f"Export download failed: {e}"
             log.error(f"{prop}: {msg}")
-            return prop, {}, {}, {}, "", msg
+            return prop, {}, {}, {}, {}, msg
         finally:
             if sftp is not None:
                 _try_remove_ros_file(ssh, sftp, "__netops_export__.rsc")
@@ -237,7 +430,7 @@ def _collect_one_blocking(dev: Device, *, delete_remote_logs: bool) -> Tuple[str
                     sftp = ssh.open_sftp()
             except Exception as e:
                 log.warning(f"{prop}: SFTP open failed for backup pulls: {e}")
-                return prop, {}, {}, {}, export_text, None
+                return prop, {}, {}, {}, {f"{identity}_export.rsc": export_text}, None
 
             try:
                 names = set(sftp.listdir("."))
@@ -284,7 +477,10 @@ def _collect_one_blocking(dev: Device, *, delete_remote_logs: bool) -> Tuple[str
         log.debug(
             f"{prop}: export + {len(hash_logs)} hash log(s) + {len(changelog_logs)} changelog file(s) + {len(hotspot)} hotspot file(s)"
         )
-        return prop, hash_logs, changelog_logs, hotspot, export_text, None
+        hash_logs = {f"{identity}_{name}": data for name, data in hash_logs.items()}
+        changelog_logs = {f"{identity}_{name}": data for name, data in changelog_logs.items()}
+        hotspot = {name.replace("hotspot/", f"hotspot/{identity}/", 1): data for name, data in hotspot.items()}
+        return prop, hash_logs, changelog_logs, hotspot, {f"{identity}_export.rsc": export_text}, None
 
     finally:
         try:
@@ -305,9 +501,9 @@ async def _collect_one(dev: Device, *, delete_remote_logs: bool):
     try:
         return await asyncio.to_thread(_collect_one_blocking, dev, delete_remote_logs=delete_remote_logs)
     except Exception as e:
-        msg = f"Unhandled error: {e}"
-        log.error(f"{dev.site}: {msg}")
-        return dev.site, {}, {}, {}, "", msg
+        msg = f"{type(e).__name__}: {e}"
+        log.error(f"{dev.site}/{dev.device} ({dev.mgmt_ip}:{dev.port}): {msg}")
+        return dev.site, {}, {}, {}, {}, msg
 
 
 # --------- CLI ---------
@@ -406,7 +602,7 @@ def daily_export_cli(
     day_root = f"{day}_Daily_Exports"
 
     async def _run() -> Tuple[
-        List[Tuple[str, Dict[str, bytes], Dict[str, bytes], Dict[str, bytes], str, Optional[str]]],
+        List[Tuple[str, Dict[str, bytes], Dict[str, bytes], Dict[str, bytes], Dict[str, str], Optional[str]]],
         List[SiteHashlogReport],
     ]:
         sem = asyncio.Semaphore(concurrency)
@@ -416,7 +612,13 @@ def daily_export_cli(
                 return await _collect_one(dev, delete_remote_logs=not keep_remote_logs)
 
         tasks = [asyncio.create_task(_run_one(d)) for d in targets]
-        results: List[Tuple[str, Dict[str, bytes], Dict[str, bytes], Dict[str, bytes], str, Optional[str]]] = []
+        task_order = {}
+        async def indexed(index, task):
+            result = await task
+            task_order[id(result)] = index
+            return result
+        tasks = [asyncio.create_task(indexed(i, task)) for i, task in enumerate(tasks)]
+        results: List[Tuple[str, Dict[str, bytes], Dict[str, bytes], Dict[str, bytes], Dict[str, str], Optional[str]]] = []
 
         if progress:
             with click.progressbar(length=len(tasks), label="Collecting", show_pos=True) as bar:
@@ -426,6 +628,25 @@ def daily_export_cli(
         else:
             for fut in asyncio.as_completed(tasks):
                 results.append(await fut)
+
+        results.sort(key=lambda result: task_order[id(result)])
+        for result, dev in zip(results, targets):
+            if result[5]:
+                detail = f"{dev.device} ({dev.mgmt_ip}:{dev.port}): {result[5]}"
+                log.error(f"{dev.site}/{detail}")
+        results = [(*result[:5], f"{dev.device} ({dev.mgmt_ip}:{dev.port}): {result[5]}" if result[5] else None)
+                   for result, dev in zip(results, targets)]
+        # Merge devices before reporting, retaining every artifact and one report per site.
+        sites = {}
+        used_by_site = {}
+        for prop, hashes, changes, assets, exports, error in results:
+            group = sites.setdefault(prop, [prop, {}, {}, {}, {}, []])
+            used = used_by_site.setdefault(prop, [set(), set(), set(), set()])
+            for index, files in enumerate((hashes, changes, assets, exports if isinstance(exports, dict) else {}), 1):
+                group[index].update(_unique_files(files, used[index - 1]))
+            if error:
+                group[5].append(error)
+        results = [tuple(group[:5] + ["; ".join(group[5]) or None]) for group in sites.values()]
 
         hashlog_reports: List[SiteHashlogReport] = []
         hashlog_reports_by_site: Dict[str, SiteHashlogReport] = {}
@@ -456,7 +677,8 @@ def daily_export_cli(
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for prop, hash_logs, changelog_logs, hotspot, export_text, err in sorted(results, key=lambda x: x[0].lower()):
                 root = f"{day_root}/{prop}"
-                zf.writestr(f"{root}/export.rsc", export_text or "")
+                for name, text in export_text.items():
+                    zf.writestr(f"{root}/{name}", text)
                 for name, data in hash_logs.items():
                     zf.writestr(f"{root}/hash-log/{name}", data)
                 report = hashlog_reports_by_site.get(prop)

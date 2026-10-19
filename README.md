@@ -36,7 +36,13 @@ Set `NETOPS_FILES_DIR` to use a different default generated-files directory.
 
 ### `netops daily-export`
 
-Collect RouterOS exports, backup logs, and hotspot assets for inventory rows matching the selected roles.
+Collect RouterOS and Junos exports for inventory rows matching the selected roles (default: `firewall,export,backup`).
+
+Use `System=Juniper` or `System=Junos`, `Access=ssh`, and the appropriate SSH `Port`, `UserEnv`, and `PwEnv` for Juniper inventory rows. Existing RouterOS inventory system values continue to work.
+
+All devices remain under their inventory Site folder. RouterOS files are named `{identity}_export.rsc`; Junos files are `{hostname}_export.conf` (display set commands) and `{hostname}_export.json` (display json). Unsafe filename characters are replaced with underscores. Repeated names receive numeric suffixes to prevent duplicate ZIP entries. If hostname detection is unavailable, the inventory Device name is used.
+
+The `backup` role also downloads logs: RouterOS hash/changelog files include the identity, and hotspot files go under `hotspot/{identity}/`. Junos user-change audit files configured with `change-log` or `interactive-commands`, plus the conventional `interactive-commands` file (including rotations, excluding symlinks) go under `junos-log/` with hostname prefixes. A `{hostname}_commit-history.txt` snapshot records available `show system commit` history. CLI activity includes read-only commands and uncommitted edits; commit history identifies commits but does not contain full diffs. If explicit audit logging is absent from the export, a warning explains that historical command details may be unavailable. Device logging settings are not changed. Junos SSH connection timeout is 30 seconds; each export command and SFTP read allows 120 seconds. Configuration formats are attempted independently. Actual permission redactions are saved and flagged in the per-device errors; ordinary `## SECRET-DATA` annotations do not invalidate an export. Errors identify the inventory device, IP, and collection stage. If SFTP is unavailable, log collection falls back to the operational CLI using an XML file listing and `show log`. Compressed rotations retrieved through the CLI are saved as expanded `.txt` files. Missing or unreadable logs produce warnings; Junos logs are never deleted. RouterOS retains its existing remote log deletion behavior unless `--keep-remote-logs` or `--testing` is used. Hashlog reports combine RouterOS logs from all devices at each site; Junos logs are preserved as raw files.
 
 Typical usage:
 

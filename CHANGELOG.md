@@ -1,6 +1,23 @@
 
 ## Unreleased
 
+## [v0.6.0] - 2026-10-19
+
+### Added
+- Juniper/Junos daily exports in JSON and display-set formats, saved as hostname-based `.json` and `.conf` files.
+- Juniper user-change audit logs and commit history snapshots for the `backup` role, with a CLI fallback when SFTP is unavailable.
+- Regression tests for Junos command handling, log selection, filename collisions, connection errors, and SSH stream handling.
+
+### Changed
+- RouterOS exports, logs, and hotspot assets use device identities within each site folder.
+- Duplicate filenames receive numeric suffixes; hashlog reports combine all RouterOS devices at each site.
+- Errors identify device addresses and collection stages; configuration formats are attempted independently.
+
+### Fixed
+- Normal Junos `SECRET-DATA` annotations no longer invalidate exports.
+- Historical log messages are not treated as command failures.
+- SSH reads drain stdout and stderr together and enforce a command deadline.
+
 ## [v0.5.1] - 2026-06-19
 
 ### Added

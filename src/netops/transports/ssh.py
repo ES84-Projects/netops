@@ -1,6 +1,7 @@
 from __future__ import annotations
 from typing import Tuple
 import paramiko
+import time
 
 __all__ = ["make_ssh_client", "ssh_exec"]
 
@@ -49,7 +50,27 @@ def ssh_exec(client: paramiko.SSHClient, cmd: str, timeout: int = 60) -> Tuple[s
     Execute a command over SSH and return (stdout, stderr, exit_code).
     """
     stdin, stdout, stderr = client.exec_command(cmd, timeout=timeout)
-    out = stdout.read().decode("utf-8", errors="ignore")
-    err = stderr.read().decode("utf-8", errors="ignore")
-    rc = stdout.channel.recv_exit_status()
-    return out, err, rc
+    channel = stdout.channel
+    out, err = bytearray(), bytearray()
+    deadline = time.monotonic() + timeout
+    try:
+        # Drain both streams together: sequential read() can block when the
+        # other stream fills the SSH receive window on a large export.
+        while True:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"SSH command exceeded {timeout}s")
+            received = False
+            if channel.recv_ready():
+                out.extend(channel.recv(65536))
+                received = True
+            if channel.recv_stderr_ready():
+                err.extend(channel.recv_stderr(65536))
+                received = True
+            if channel.exit_status_ready() and not channel.recv_ready() and not channel.recv_stderr_ready():
+                break
+            if not received:
+                time.sleep(0.01)
+        rc = channel.recv_exit_status()
+        return out.decode("utf-8", errors="ignore"), err.decode("utf-8", errors="ignore"), rc
+    finally:
+        channel.close()
