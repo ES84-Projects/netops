@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 import posixpath
 import re
+import stat
 
 from .transports.ssh import make_ssh_client
 from .transports.sftp import sftp_upload_file, ensure_dir_over_ssh
@@ -20,7 +21,7 @@ __all__ = [
 ]
 
 
-_DAILY_EXPORT_ZIP_RE = re.compile(r"^(?P<day>\d{4}-\d{2}-\d{2})_Daily_Exports(?:_SAFE)?\.zip$", re.I)
+_DAILY_EXPORT_ZIP_RE = re.compile(r"^(?P<day>\d{4}-\d{2}-\d{2})(?:_\d{6}(?:_\d{6})?)?_Daily_Exports(?:_SAFE)?\.zip$", re.I)
 
 
 @dataclass(frozen=True)
@@ -82,8 +83,8 @@ def cleanup_old_daily_exports(
     """
     Delete old daily-export zip files from the file server.
 
-    Only files named like YYYY-MM-DD_Daily_Exports.zip or
-    YYYY-MM-DD_Daily_Exports_SAFE.zip are eligible.
+    Only dated daily-export ZIPs (legacy or timestamped) are eligible.
+    Directories and symlinks are never removed. Dates come from filenames.
     """
     if retention_days < 1:
         raise ValueError("retention_days must be at least 1")
@@ -105,6 +106,9 @@ def cleanup_old_daily_exports(
             for ent in sftp.listdir_attr(remote_dir):
                 scanned += 1
                 filename = ent.filename
+                mode = getattr(ent, "st_mode", None)
+                if mode is not None and not stat.S_ISREG(mode):
+                    continue
                 file_date = _daily_export_zip_date(filename)
                 if file_date is None:
                     continue

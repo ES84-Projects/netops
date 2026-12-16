@@ -3,6 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import unittest
+import stat
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from netops.config import FileSvrCfg
 from netops import uploader
@@ -95,6 +98,34 @@ class DailyExportCleanupTests(unittest.TestCase):
         self.assertEqual(len(result.expired), 1)
         self.assertEqual(result.deleted, result.expired)
         self.assertEqual(sftp.removed, result.expired)
+
+    def test_90_day_boundary_legacy_timestamped_and_unrelated_files(self):
+        today = datetime.now().date()
+        expired = f"{today - timedelta(days=91):%Y-%m-%d}_040000_123456_Daily_Exports.zip"
+        boundary = f"{today - timedelta(days=90):%Y-%m-%d}_Daily_Exports.zip"
+        recent = f"{today - timedelta(days=89):%Y-%m-%d}_040000_Daily_Exports.zip"
+        unrelated = f"{today - timedelta(days=300):%Y-%m-%d}_Daily_Exports_EMAIL_001.zip"
+        sftp = _FakeSftp([expired, boundary, recent, unrelated])
+        with patch.object(uploader, "make_ssh_client", return_value=_FakeSsh(sftp)):
+            result = uploader.cleanup_old_daily_exports(self.cfg, subdir="daily", retention_days=90)
+        self.assertEqual(result.matched, 3)
+        self.assertEqual(result.deleted, ["/base/daily/" + expired])
+
+    def test_cleanup_skips_symlinks_and_directories_and_reports_permission_errors(self):
+        sftp = _FakeSftp([])
+        sftp.listdir_attr = lambda _: [
+            SimpleNamespace(filename=self.old_name, st_mode=stat.S_IFLNK),
+            SimpleNamespace(filename=self.old_safe_name, st_mode=stat.S_IFDIR),
+            SimpleNamespace(filename="2020-01-01_Daily_Exports.zip", st_mode=stat.S_IFREG),
+        ]
+        def denied(_):
+            raise PermissionError("denied")
+        sftp.remove = denied
+        with patch.object(uploader, "make_ssh_client", return_value=_FakeSsh(sftp)):
+            result = uploader.cleanup_old_daily_exports(self.cfg, subdir="daily", retention_days=90)
+        self.assertEqual(result.matched, 1)
+        self.assertEqual(result.deleted, [])
+        self.assertEqual(result.failed, ["/base/daily/2020-01-01_Daily_Exports.zip"])
 
 
 if __name__ == "__main__":

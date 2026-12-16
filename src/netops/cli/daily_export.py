@@ -6,6 +6,8 @@ import stat
 import re
 import zipfile
 import xml.etree.ElementTree as ET
+import hashlib
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
@@ -17,7 +19,9 @@ from ..inventory import load_inventory_csv, select, Device
 from ..config import load_env, resolve_env, FileSvrCfg
 from ..logging import setup_logging, get_logger
 from ..uploader import cleanup_old_daily_exports, upload_to_file_server, remove_from_file_server
-from ..emailer import send_email_with_attachment
+from ..emailer import send_email_with_attachment, attachment_message
+from ..export_delivery import build_email_archives
+from ..junos_incremental import export_lock, load_state, save_state, incremental_logs
 from ..paths import generated_file_path
 from ..reports.hashlog import SiteHashlogReport, build_hashlog_workbook_bytes, build_site_hashlog_report
 from ..transports.ssh import make_ssh_client, ssh_exec
@@ -240,7 +244,7 @@ def _junos_command(ssh, command: str) -> str:
         raise TimeoutError(f"Junos command timed out after 120s: {command}") from exc
 
 
-def _collect_junos_logs_cli(ssh, hostname: str, log, label: str, configuration: str = "") -> Dict[str, bytes]:
+def _collect_junos_logs_cli(ssh, hostname: str, log, label: str, configuration: str = "", failures=None) -> Dict[str, bytes]:
     """Read logs through operational CLI when the SFTP subsystem is unavailable."""
     listing = _junos_command(ssh, "file list /var/log/ detail | display xml | no-more")
     root = ET.fromstring(listing)
@@ -269,6 +273,8 @@ def _collect_junos_logs_cli(ssh, hostname: str, log, label: str, configuration: 
             logs[f"junos-log/{hostname}_{saved_name}"] = text.encode("utf-8")
         except Exception as exc:
             log.warning(f"{label}: cannot read {name} through CLI: {exc}")
+            if failures is not None:
+                failures.append(f"log download: cannot read {name} through CLI: {exc}")
     if not logs:
         log.warning(f"{label}: no readable user-change log files found through CLI")
     return logs
@@ -314,6 +320,7 @@ def _collect_junos(dev: Device):
                 logs[f"junos-log/{hostname}_commit-history.txt"] = history.encode("utf-8")
             except Exception as exc:
                 log.warning(f"{dev.site}/{hostname}: cannot collect commit history: {exc}")
+                errors.append(f"commit history: {exc}")
             try:
                 bases = _junos_log_names(exports.get(f"{hostname}_export.conf", ""))
                 # Collect regular syslog files, including rotations, but exclude directories,
@@ -332,12 +339,14 @@ def _collect_junos(dev: Device):
                         logs[f"junos-log/{hostname}_{_safe_name(name)}"] = _sftp_read_bytes(sftp, f"/var/log/{name}")
                     except Exception as exc:
                         log.warning(f"{dev.site}/{hostname}: cannot download {name}: {exc}")
+                        errors.append(f"log download: cannot read {name}: {exc}")
             except Exception as exc:
                 log.info(f"{dev.site}/{hostname}: SFTP unavailable ({exc}); trying CLI log collection")
                 try:
-                    logs.update(_collect_junos_logs_cli(ssh, hostname, log, f"{dev.site}/{hostname}", exports.get(f"{hostname}_export.conf", "")))
+                    logs.update(_collect_junos_logs_cli(ssh, hostname, log, f"{dev.site}/{hostname}", exports.get(f"{hostname}_export.conf", ""), failures=errors))
                 except Exception as fallback_exc:
                     log.warning(f"{dev.site}/{hostname}: Junos logs unavailable through SFTP ({exc}) and CLI ({fallback_exc})")
+                    errors.append(f"log download: SFTP and CLI unavailable: {fallback_exc}")
         return dev.site, {}, {}, logs, exports, "; ".join(errors) or None
     except Exception as exc:
         return dev.site, {}, {}, logs, exports, f"{stage}: {type(exc).__name__}: {exc}"
@@ -508,6 +517,24 @@ async def _collect_one(dev: Device, *, delete_remote_logs: bool):
 
 # --------- CLI ---------
 
+def _summary_lines(day, results, reports, notes, incremental):
+    bad = sum(bool(result[5]) for result in results)
+    lines = [f"Daily export summary for {day}",
+             f"Sites: {len(results)}; complete: {len(results) - bad}; incomplete: {bad}",
+             f"Configuration exports: {sum(len(result[4]) for result in results)}",
+             f"Hashlog rows: {sum(len(report.rows) for report in reports)}; "
+             f"parse errors: {sum(int(report.summary['Parse Errors']) for report in reports)}",
+             f"Junos audit logs: {'new entries since last completed upload/email run (initial/gap baselines included)' if incremental else 'full available history'}",
+             "Commit history is a full snapshot. Junos device logs are never deleted.", "", "Sites:"]
+    for site, hashes, changes, assets, exports, error in sorted(results, key=lambda row: row[0].lower()):
+        lines.append(f"{site}: {'INCOMPLETE' if error else 'OK'}; exports={len(exports)}, "
+                     f"hashlogs={len(hashes)}, changelogs={len(changes)}, assets/audit files={len(assets)}")
+        if error:
+            lines.append(f"  {error}")
+    if notes:
+        lines.extend(["", "Collection notes:", *sorted(notes)])
+    return lines
+
 @click.command("daily-export")
 @click.option("-I", "--inventory", "inventory_path", default="inventory.csv",
               help="Unified inventory CSV (Site,Device,MgmtIP,System,Roles,Access,Port,UserEnv,PwEnv,Enabled,Notes).")
@@ -525,8 +552,14 @@ async def _collect_one(dev: Device, *, delete_remote_logs: bool):
               help="Include combined per-site hashlog text, per-site CSVs, and a summary XLSX in the export zip.")
 @click.option("--cleanup/--no-cleanup", "remote_cleanup", default=True, show_default=True,
               help="Clean old daily export zips from the file server after upload.")
-@click.option("--cleanup-days", default=180, show_default=True, type=click.IntRange(1, 3650),
+@click.option("--cleanup-days", default=90, show_default=True, type=click.IntRange(1, 3650),
               help="Keep remote daily export zips for this many days.")
+@click.option("--email-max-mb", default=25, show_default=True, type=click.IntRange(1, 50),
+              help="Maximum encoded email size in decimal MB, including attachment encoding.")
+@click.option("--junos-incremental/--junos-full-logs", default=True, show_default=True,
+              help="Collect only Junos audit entries after the last successfully uploaded and emailed cursor.")
+@click.option("--junos-state", default=None, type=click.Path(path_type=Path),
+              help="Persistent Junos cursor file; default: files/.state/daily_export_junos.json.")
 @click.option("--progress/--no-progress", default=True, show_default=True,
               help="Show overall progress bar.")
 @click.option("--concurrency", default=6, show_default=True, type=click.IntRange(1, 64),
@@ -545,6 +578,9 @@ def daily_export_cli(
     hashlog_report,
     remote_cleanup,
     cleanup_days,
+    email_max_mb,
+    junos_incremental,
+    junos_state,
     progress,
     concurrency,
     log_file,
@@ -565,6 +601,27 @@ def daily_export_cli(
     setup_logging(level=log_level, log_file=log_file)
     log = get_logger()
     load_env()
+
+    state_path = junos_state or generated_file_path(".state/daily_export_junos.json")
+    try:
+        with export_lock(state_path.with_suffix(".lock")):
+            _execute_daily_export(inventory_path, single, roles, no_email, keep,
+                                  keep_remote_logs, testing, hashlog_report, remote_cleanup,
+                                  cleanup_days, progress, concurrency, email_max_mb,
+                                  junos_incremental, state_path)
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+def _execute_daily_export(inventory_path, single, roles, no_email, keep,
+                          keep_remote_logs, testing, hashlog_report, remote_cleanup,
+                          cleanup_days, progress, concurrency, email_max_mb,
+                          junos_incremental, state_path):
+    log = get_logger()
+    state = load_state(state_path) if junos_incremental else {"version": 1, "devices": {}}
+    notes: list[str] = []
+    if junos_incremental and no_email:
+        notes.append("Junos cursors will be held: test-recipient delivery does not advance full-distribution cursors")
 
     # load inventory and select targets
     devs = load_inventory_csv(inventory_path)
@@ -597,7 +654,9 @@ def daily_export_cli(
         targets = [d for d in targets if d.site.lower() in chosen]
 
     day = datetime.now().strftime("%Y-%m-%d")
-    zip_path = generated_file_path(f"{day}_Daily_Exports.zip")
+    # Incremental runs must never overwrite a previous run's only copy of new logs.
+    stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
+    zip_path = generated_file_path(f"{stamp}_Daily_Exports.zip")
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     day_root = f"{day}_Daily_Exports"
 
@@ -609,7 +668,24 @@ def daily_export_cli(
 
         async def _run_one(dev: Device):
             async with sem:
-                return await _collect_one(dev, delete_remote_logs=not keep_remote_logs)
+                result = await _collect_one(dev, delete_remote_logs=not keep_remote_logs)
+                if junos_incremental and dev.system.strip().lower() in {"juniper", "junos"} and dev.has_role("backup"):
+                    key = hashlib.sha256(f"{dev.site}\0{dev.mgmt_ip}\0{dev.port}".encode()).hexdigest()
+                    bases = set()
+                    for filename, configuration in result[4].items():
+                        if filename.endswith("_export.conf"):
+                            hostname = filename.removesuffix("_export.conf")
+                            bases.update(f"junos-log/{hostname}_{name}" for name in _junos_log_names(configuration))
+                    assets, pending, warnings = await asyncio.to_thread(
+                        incremental_logs, result[3], state["devices"].get(key, {}), bases)
+                    for warning in warnings:
+                        notes.append(f"{dev.site}/{dev.device}: {warning}")
+                    if not result[5]:
+                        state["devices"][key] = pending
+                    else:
+                        notes.append(f"{dev.site}/{dev.device}: cursor held because collection was incomplete")
+                    result = (*result[:3], assets, *result[4:])
+                return result
 
         tasks = [asyncio.create_task(_run_one(d)) for d in targets]
         task_order = {}
@@ -664,6 +740,7 @@ def daily_export_cli(
                 hashlog_reports_ready = True
             except Exception as e:
                 log.warning(f"hashlog report generation failed: {e}")
+                notes.append(f"Hashlog report generation failed: {e}")
                 hashlog_reports = []
                 hashlog_reports_by_site = {}
 
@@ -672,6 +749,7 @@ def daily_export_cli(
                     hashlog_workbook = build_hashlog_workbook_bytes(hashlog_reports, day=day)
                 except Exception as e:
                     log.warning(f"hashlog workbook generation failed: {e}")
+                    notes.append(f"Hashlog workbook generation failed: {e}")
                     hashlog_workbook = None
 
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
@@ -693,6 +771,9 @@ def daily_export_cli(
 
             if hashlog_workbook is not None:
                 zf.writestr(f"{day_root}/{day}_Hashlog_Report.xlsx", hashlog_workbook)
+
+            summary = _summary_lines(day, results, hashlog_reports, notes, junos_incremental)
+            zf.writestr(f"{day_root}/SUMMARY.txt", "\n".join(summary) + "\n")
 
         return results, hashlog_reports
 
@@ -733,6 +814,7 @@ def daily_export_cli(
     log.info(f"uploaded to {remote_path}")
 
     cleanup_result = None
+    cleanup_error = None
     if remote_cleanup:
         try:
             cleanup_result = cleanup_old_daily_exports(
@@ -760,6 +842,7 @@ def daily_export_cli(
                 log.warning(f"remote cleanup failed to delete {remote_file}")
         except Exception as e:
             log.warning(f"remote cleanup failed: {e}")
+            cleanup_error = str(e)
     else:
         log.info("remote cleanup skipped per --no-cleanup")
 
@@ -770,98 +853,84 @@ def daily_export_cli(
         else:
             log.warning("testing: remote zip removal failed (left remote copy in place)")
 
-    # Gmail-safe email
-    DISALLOWED = {".exe", ".dll", ".js", ".cmd", ".bat", ".sh", ".reg", ".msi", ".vbs", ".jar", ".scr", ".ps1"}
-    contains_disallowed = False
-    try:
-        with zipfile.ZipFile(zip_path, "r") as src:
-            for zi in src.infolist():
-                zpath = zi.filename.replace("\\", "/").lower()
-                ext = Path(zpath).suffix.lower()
-                if "/hotspot/" in zpath or ext in DISALLOWED:
-                    contains_disallowed = True
-                    break
-    except Exception:
-        contains_disallowed = True
-
-    sanitized_zip: Path | None = None
-    safe_name = zip_path.with_name(f"{zip_path.stem}_SAFE.zip")
-
-    if contains_disallowed:
-        with zipfile.ZipFile(zip_path, "r") as src, zipfile.ZipFile(
-            safe_name, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
-        ) as dst:
-            for zi in src.infolist():
-                zpath = zi.filename.replace("\\", "/")
-                zpath_l = zpath.lower()
-                ext = Path(zpath_l).suffix
-                if "/hotspot/" in zpath_l or ext in DISALLOWED:
-                    continue
-                dst.writestr(zpath, src.read(zi))
-        sanitized_zip = safe_name
-
+    # File server keeps the single, unsanitized archive. Only these email copies split.
     sender = os.getenv("GMAIL_USER", "")
     app_pw = os.getenv("GMAIL_APP_PASSWORD", "")
-    subj = f"{day} Daily Exports"
-
-    body_lines = [f"Daily exports for {day}", f"Uploaded to: {remote_path}"]
-    if testing:
-        body_lines.append("TESTING MODE: remote zip was uploaded to test connectivity and then removed.")
-    if hashlog_report:
-        body_lines.append("Hashlog report included in the export zip.")
-    if cleanup_result is not None:
-        mode = "dry-run" if cleanup_result.dry_run else "live"
-        body_lines.append(
-            f"Remote cleanup ({mode}): retention={cleanup_result.retention_days} days, "
-            f"expired={len(cleanup_result.expired)}, deleted={len(cleanup_result.deleted)}."
-        )
-    if contains_disallowed:
-        body_lines.append("Note: Attachment omitted due to Gmail security policy (hotspot assets or disallowed file types).")
-    body = "\n".join(body_lines)
-
     recipients = ["eshortt@telcomsys.net"] if no_email else [
-        "eshortt@telcomsys.net",
-        "jedwards@ripheat.com",
-        "rkammerman@telcomsys.net",
+        "eshortt@telcomsys.net", "jedwards@ripheat.com", "rkammerman@telcomsys.net",
     ]
-
-    try:
-        if not contains_disallowed:
-            send_email_with_attachment(
-                sender, app_pw, os.getenv("SMTP_HOST", "smtp.gmail.com"),
-                int(os.getenv("SMTP_PORT", "587")),
-                recipients, subj, body, zip_path
-            )
-        else:
-            if sanitized_zip and sanitized_zip.exists():
-                send_email_with_attachment(
-                    sender, app_pw, os.getenv("SMTP_HOST", "smtp.gmail.com"),
-                    int(os.getenv("SMTP_PORT", "587")),
-                    recipients, subj, body, sanitized_zip
-                )
-            else:
-                link_note = generated_file_path("EXPORT_LINK.txt")
-                link_note.write_text(body, encoding="utf-8")
-                send_email_with_attachment(
-                    sender, app_pw, os.getenv("SMTP_HOST", "smtp.gmail.com"),
-                    int(os.getenv("SMTP_PORT", "587")),
-                    recipients, subj, body, link_note
-                )
-                try:
-                    link_note.unlink(missing_ok=True)
-                except Exception:
-                    pass
-        log.info(f"email sent to {', '.join(recipients)}")
-    except Exception as e:
-        log.error(f"email failed: {e}")
-
-    # local cleanup (delete BOTH normal + _SAFE zips unless --keep)
-    if not keep:
-        for p in (zip_path, safe_name):
-            try:
-                p.unlink(missing_ok=True)
-            except Exception as e:
-                log.warning(f"failed to delete local file {p.name}: {e}")
-        log.info("cleaned local zip(s)")
+    max_message_bytes = email_max_mb * 1_000_000
+    with zipfile.ZipFile(zip_path) as archive:
+        uncompressed_bytes = sum(info.file_size for info in archive.infolist())
+    summary = _summary_lines(day, results, hashlog_reports, notes, junos_incremental)
+    cleanup_failed = bool(cleanup_error or (cleanup_result and cleanup_result.failed))
+    delivery = [
+        f"Full archive on file server: {remote_path}",
+        f"Archive: {zip_path.stat().st_size:,} bytes compressed; {uncompressed_bytes:,} bytes uncompressed.",
+    ]
+    if testing:
+        delivery.append("TESTING: uploaded archive removed; Junos cursors unchanged; cleanup is dry-run.")
+    if cleanup_error:
+        delivery.append(f"RETENTION FAILED: {cleanup_error}")
+    elif cleanup_result is not None:
+        delivery.append(
+            f"Retention: {cleanup_days} days; cutoff={cleanup_result.cutoff_date}; "
+            f"scanned={cleanup_result.scanned}, matched={cleanup_result.matched}, "
+            f"expired={len(cleanup_result.expired)}, deleted={len(cleanup_result.deleted)}, "
+            f"failed={len(cleanup_result.failed)}; dry-run={cleanup_result.dry_run}."
+        )
     else:
-        log.info("kept local zip(s) per --keep")
+        delivery.append("Retention SKIPPED by --no-cleanup.")
+    # Bound the email body; full per-site details and warnings are in SUMMARY.txt.
+    brief = "\n".join(summary)
+    if len(brief) > 12_000:
+        brief = brief[:12_000] + "\n[Summary shortened here; complete SUMMARY.txt is inside the archive.]"
+    body_base = "\n".join(delivery) + "\n\n" + brief
+    try:
+        with TemporaryDirectory(prefix="netops-email-", dir=zip_path.parent) as directory:
+            # Base64 expands data by about 37% with MIME line endings. Reserve
+            # another 250 kB for headers and the bounded summary, then verify
+            # the actual serialized messages for every recipient before sending.
+            archive_budget = (max_message_bytes - 250_000) * 57 // 78
+            parts, omitted = build_email_archives(zip_path, Path(directory), max_archive_bytes=archive_budget)
+            part_list = "\n".join(f"  {part.name}: {part.stat().st_size:,} bytes" for part in parts)
+            body = (body_base + f"\n\nEmail ZIPs: {len(parts)}; security exclusions: {omitted} files "
+                    "(preserved on file server).\nEach ZIP opens independently. "
+                    "If __email_fragments__/manifest.json is present, it describes reconstruction "
+                    "of individual oversized files.\n" + part_list)
+            # A pathological number of parts must not make the manifest email too big.
+            if len(body) > 32_000:
+                body = body_base + f"\n\nEmail ZIPs: {len(parts)}; security exclusions: {omitted}. " + \
+                    "Each ZIP opens independently; see __email_fragments__/manifest.json for oversized files."
+            plan = []
+            for number, part in enumerate(parts, 1):
+                subject = f"{day} Daily Exports [{number}/{len(parts)}]"
+                sizes = [len(attachment_message(sender, recipient, subject, body, part)) for recipient in recipients]
+                if max(sizes) > max_message_bytes:
+                    raise ValueError(f"Encoded email exceeds {email_max_mb} MB: {part.name}")
+                plan.append((part, subject))
+                log.info(f"email preflight: {part.name}: archive={part.stat().st_size} bytes; "
+                         f"largest encoded message={max(sizes)} bytes; cap={max_message_bytes}")
+            for part, subject in plan:
+                send_email_with_attachment(
+                    sender, app_pw, os.getenv("SMTP_HOST", "smtp.gmail.com"),
+                    int(os.getenv("SMTP_PORT", "587")), recipients, subject, body, part,
+                    max_message_bytes=max_message_bytes,
+                )
+            log.info(f"sent {len(parts)} email(s) per recipient to {', '.join(recipients)}")
+    except Exception as exc:
+        log.error(f"Email delivery incomplete; full local archive retained at {zip_path}: {exc}")
+        raise click.ClickException(f"Email delivery incomplete (do not blindly retry partially sent batches): {exc}; "
+                                   f"archive retained at {zip_path}") from exc
+
+    # Advance only after both delivery channels succeeded. A failed/partial
+    # email batch replays on the next run, favoring duplicates over omissions.
+    if junos_incremental and not testing and not no_email:
+        save_state(state_path, state)
+    if not keep:
+        zip_path.unlink(missing_ok=True)
+        log.info("cleaned local archive after successful upload and email")
+    else:
+        log.info("kept local archive per --keep")
+    if cleanup_failed:
+        raise click.ClickException("File-server retention failed; see summary/log. Archive uploaded and email sent.")
