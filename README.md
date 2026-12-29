@@ -34,6 +34,19 @@ Set `NETOPS_FILES_DIR` to use a different default generated-files directory.
 
 ## Commands
 
+### `netops abuse-monitor`
+
+Monitoring-only RouterOS incident tooling for the seven reported properties.
+Selects enabled SSH FW1 devices without a role requirement; uses the shared SSH
+transport/credential resolver with strict host-key checking by default. Separates
+forwarded traffic from router output to the two reported destinations on TCP
+80/443. Includes offline plans, verified deployment/removal, central JSON collection
+and opt-in deduplicated Telegram alerts. A separate offline `summary` mode groups
+activity across properties for daily reporting, suppressing quiet Telegram reports
+by default. The runner example collects every five minutes and reports at 9 AM
+Eastern. See [setup, attribution limits, collection
+and recovery](docs/abuse-monitor.md). No router deployment or delivery happens by default.
+
 ### `netops daily-export`
 
 Collect RouterOS and Junos exports for inventory rows matching the selected roles (default: `firewall,export,backup`).

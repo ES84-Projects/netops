@@ -1,0 +1,8 @@
+# Example only: replace /opt/netops and its .venv with the existing runner paths.
+# The cron daemon must use America/New_York for 09:00 Eastern (EST/EDT).
+# Create files/ first; reuse verified router host keys and the runner's .env.
+# Frequent collection is silent. Both commands use built-in OS locks.
+*/5 * * * * cd /opt/netops && /opt/netops/.venv/bin/netops abuse-monitor collect --inventory /opt/netops/inventory.csv --reported --known-hosts /opt/netops/known_hosts --env-file /opt/netops/.env --state /opt/netops/files/.state/abuse_monitor.json --output-dir /opt/netops/files/abuse_monitor >> /opt/netops/files/abuse-monitor-collect.log 2>&1
+
+# One combined summary at 09:00; quiet periods are saved but not sent.
+0 9 * * * cd /opt/netops && /opt/netops/.venv/bin/netops abuse-monitor summary --reported --output-dir /opt/netops/files/abuse_monitor --summary-state /opt/netops/files/.state/abuse_monitor_summary.json --env-file /opt/netops/.env --telegram --only-active >> /opt/netops/files/abuse-monitor-summary.log 2>&1

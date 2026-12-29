@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import click
 
+from .abuse_monitor import abuse_monitor
 from .daily_export import daily_export_cli
 from .mass_config import mass_config_cli
 from .pw_gen import pw_gen_cli
@@ -15,6 +16,7 @@ def cli():
     pass
 
 
+cli.add_command(abuse_monitor)
 cli.add_command(speed_audit_cli, name="speed-audit")
 cli.add_command(daily_export_cli, name="daily-export")
 cli.add_command(mass_config_cli, name="mass-config")

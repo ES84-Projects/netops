@@ -15,7 +15,7 @@ import zlib
 
 
 @contextmanager
-def export_lock(path: Path):
+def export_lock(path: Path, *, operation: str = "daily export"):
     """OS lock releases automatically after a crash; the lock file is persistent."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as stream:
@@ -32,7 +32,7 @@ def export_lock(path: Path):
                 import fcntl
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            raise RuntimeError(f"Another daily export holds {path}") from exc
+            raise RuntimeError(f"Another {operation} holds {path}") from exc
         try:
             yield
         finally:
